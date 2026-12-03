@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AquaGuard Simulation</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:Tahoma,Arial,sans-serif;background:#0b1f2e;color:#e6f1f7}
+header{padding:12px 16px;background:#0D5C2F;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px}
+header h1{margin:0;font-size:20px}header span{font-size:13px;opacity:.9}
+main{display:grid;grid-template-columns:2fr 1fr;gap:12px;padding:12px}
+@media(max-width:850px){main{grid-template-columns:1fr}}
+.card{background:#12304a;border-radius:12px;padding:12px}
+canvas{width:100%;display:block;background:#0e2638;border-radius:8px}
+h2{margin:0 0 8px;font-size:15px;color:#7fd4a0}
+.row{display:flex;align-items:center;gap:8px;margin:8px 0;font-size:13px;flex-wrap:wrap}
+.row label{min-width:110px}input[type=range]{flex:1}
+button{background:#E8730C;color:#fff;border:0;border-radius:8px;padding:8px 12px;font-size:13px;cursor:pointer;font-family:inherit}
+button.g{background:#1d6b43}button.r{background:#a32a2a}
+table{width:100%;border-collapse:collapse;font-size:13px}td,th{padding:5px;text-align:center;border-bottom:1px solid #244a68}
+.ok{color:#5be08a}.bad{color:#ff6b6b;font-weight:bold}
+#alert{padding:10px;border-radius:8px;font-size:14px;background:#17402b;text-align:center}
+#alert.bad{background:#7a1f1f;animation:b 1s infinite}@keyframes b{50%{opacity:.6}}
+#log{max-height:130px;overflow:auto;font-size:12px;line-height:1.7}
+.note{font-size:11px;opacity:.7;margin-top:6px}
+</style></head><body>
+<header><h1>AquaGuard — محاكاة شبكة كشف تسرب المياه</h1><span>نموذج أولي (محاكاة) · ESP32 + حساس ضغط + عداد تدفق · 3 نقاط</span></header>
+<main>
+<div>
+<div class="card"><h2>الشبكة (مباشر)</h2><canvas id="net" width="900" height="360"></canvas></div>
+<div class="card" style="margin-top:12px"><h2>قراءات التدفق والضغط عند النقاط</h2><canvas id="chart" width="900" height="220"></canvas></div>
+</div>
+<div>
+<div class="card"><div id="alert">الشبكة سليمة</div>
+<table style="margin-top:10px"><tr><th>النقطة</th><th>تدفق L/min</th><th>ضغط bar</th><th>الحالة</th></tr>
+<tbody id="tb"></tbody></table></div>
+<div class="card" style="margin-top:12px"><h2>التحكم</h2>
+<div class="row"><label>مكان التسريب</label><select id="seg"><option value="0">بين المصدر ونقطة 1</option><option value="1" selected>بين نقطة 1 ونقطة 2</option><option value="2">بين نقطة 2 ونقطة 3</option></select></div>
+<div class="row"><label>حجم التسريب</label><input id="size" type="range" min="1" max="15" value="6"><b id="sv">6</b> L/min</div>
+<div class="row"><label>الاستهلاك</label><input id="dem" type="range" min="10" max="60" value="30"><b id="dv">30</b> L/min</div>
+<div class="row"><label>ضوضاء الحساسات</label><input id="noise" type="range" min="0" max="10" value="3"><b id="nv">3</b>%</div>
+<div class="row"><button id="lk">إنشاء تسريب</button><button class="g" id="fx">إصلاح</button><button class="r" id="rs">إعادة ضبط</button></div>
+<div class="note">المنطق: كل ESP32 يقيس التدفق والضغط. لو الفرق في التدفق بين نقطتين متتاليتين زاد عن العتبة (مع هبوط ضغط غير طبيعي) يتحدد القطاع بينهم كمشتبه.</div></div>
+<div class="card" style="margin-top:12px"><h2>السجل</h2><div id="log"></div></div>
+</div></main>
+<script>
+const $=id=>document.getElementById(id);
+const S={leak:null,t:0,hist:[],det:null,detAt:null,leakAt:null};
+const names=["نقطة 1","نقطة 2","نقطة 3"];
+const THR=2.0; // L/min flow imbalance threshold
+const rnd=()=>Math.random()*2-1;
+function model(){
+  const dem=+$("dem").value, nz=+$("noise").value/100;
+  const L=S.leak?S.leak.size:0, seg=S.leak?S.leak.seg:-1;
+  // demand split: each of 3 zones draws dem/3 downstream of its point
+  const d=dem/3;
+  // flows measured at points: flow passing through point i
+  let f=[0,0,0];
+  // downstream of point3: d ; through point3 flow = d (+ leak after it, none: seg 2 is between p2 and p3)
+  f[2]=d+(seg===3?L:0);
+  f[1]=f[2]+d+(seg===2?L:0);
+  f[0]=f[1]+d+(seg===1?L:0);
+  const inlet=f[0]+(seg===0?L:0);
+  // pressure: source 4.0 bar, loss ~ k*Q^2 per segment, extra drop from leak
+  const k=0.0009; let p=[],cur=4.0;
+  const qs=[inlet,f[0],f[1]];
+  for(let i=0;i<3;i++){cur-=k*qs[i]*qs[i]+(seg===i?0.012*L*L/ (1+L/8):0)*0.4; p.push(cur);}
+  const meas=f.map(x=>Math.max(0,x*(1+rnd()*nz*1.5)));
+  const pm=p.map(x=>x+rnd()*nz*0.25);
+  return {f:meas,p:pm,inlet:inlet*(1+rnd()*nz*1.5),truef:f,seg};
+}
+function detect(m){
+  // imbalance between consecutive points; segment 0 uses inlet vs p1 (meter at source)
+  const diffs=[m.inlet-m.f[0],m.f[0]-m.f[1],m.f[1]-m.f[2]-0];
+  // expected consumption between points = dem/3
+  const d=+$("dem").value/3;
+  const imb=[m.inlet-m.f[0]-0, m.f[0]-m.f[1]-d, m.f[1]-m.f[2]-d];
+  imb[0]=m.inlet-m.f[0]; // no consumption between source and p1
+  return imb;
+}
+function push(m,imb){
+  S.hist.push({f:m.f.slice(),p:m.p.slice(),imb:imb.slice()});
+  if(S.hist.length>150)S.hist.shift();
+}
+function avgImb(){
+  const n=Math.min(8,S.hist.length);if(!n)return[0,0,0];
+  const a=[0,0,0];for(let i=S.hist.length-n;i<S.hist.length;i++)for(let j=0;j<3;j++)a[j]+=S.hist[i].imb[j]/n;return a;
+}
+function log(t){const e=document.createElement("div");e.textContent=new Date().toLocaleTimeString("ar-EG")+" — "+t;$("log").prepend(e);}
+let lastDet=null;
+function step(){
+  S.t++;const m=model();const imb=detect(m);push(m,imb);
+  const a=avgImb();let idx=-1,mx=THR;
+  a.forEach((v,i)=>{if(v>mx){mx=v;idx=i;}});
+  const tb=$("tb");tb.innerHTML="";
+  for(let i=0;i<3;i++){
+    const hot=idx===i||idx===i+1&&false;
+    const tr=document.createElement("tr");
+    tr.innerHTML=`<td>${names[i]}</td><td>${m.f[i].toFixed(1)}</td><td>${m.p[i].toFixed(2)}</td><td class="${(idx===i||idx===i+1)?'bad':'ok'}">${(idx===i||idx===i+1)?'مجاور لتسريب':'سليم'}</td>`;tb.appendChild(tr);
+  }
+  const al=$("alert");
+  const segName=["المصدر ← نقطة 1","نقطة 1 ← نقطة 2","نقطة 2 ← نقطة 3"];
+  if(idx>=0){
+    al.className="bad";al.textContent="⚠ تسريب مشتبه في القطاع: "+segName[idx]+" (فرق تدفق "+mx.toFixed(1)+" L/min)";
+    if(lastDet!==idx){lastDet=idx;const dt=S.leakAt?((Date.now()-S.leakAt)/1000).toFixed(1):"-";log("تم كشف التسريب في "+segName[idx]+(S.leak?" بعد "+dt+" ثانية":""));}
+  }else{al.className="";al.textContent="الشبكة سليمة";lastDet=null;}
+  draw(m,idx);drawChart();
+}
+const cv=$("net"),cx=cv.getContext("2d");
+const PX=[110,330,550,770],PY=180;
+function draw(m,idx){
+  const W=cv.width,H=cv.height;cx.clearRect(0,0,W,H);
+  // pipes (left to right: source -> p1 -> p2 -> p3)
+  const pts=[[60,PY],[PX[1]-110,PY]];
+  const nodes=[[60,PY],[PX[0]+120,PY],[PX[1]+120,PY],[PX[2]+120,PY]];
+  const labels=["مصدر","1","2","3"];
+  for(let i=0;i<3;i++){
+    const x1=nodes[i][0],x2=nodes[i+1][0];
+    const isBad=idx===i;
+    cx.lineWidth=18;cx.strokeStyle=isBad?"#a33":"#2a5d86";cx.beginPath();cx.moveTo(x1,PY);cx.lineTo(x2,PY);cx.stroke();
+    cx.lineWidth=8;cx.strokeStyle=isBad?"#f66":"#4aa3df";cx.setLineDash([10,10]);cx.lineDashOffset=-S.t*3;cx.beginPath();cx.moveTo(x1,PY);cx.lineTo(x2,PY);cx.stroke();cx.setLineDash([]);
+    // consumption branch below
+    if(i>=0){const bx=x2-0;}
+  }
+  // consumers
+  for(let i=1;i<4;i++){const x=nodes[i][0];cx.strokeStyle="#2a5d86";cx.lineWidth=8;cx.beginPath();cx.moveTo(x,PY);cx.lineTo(x,PY+70);cx.stroke();cx.fillStyle="#1d6b43";cx.fillRect(x-22,PY+70,44,26);cx.fillStyle="#fff";cx.font="12px Tahoma";cx.textAlign="center";cx.fillText("استهلاك",x,PY+88);}
+  // leak
+  if(S.leak){const sg=S.leak.seg;const x=(nodes[sg][0]+nodes[sg+1][0])/2;
+    for(let k=0;k<6;k++){const a=(S.t*0.3+k)%6;cx.fillStyle="rgba(120,200,255,.8)";cx.beginPath();cx.arc(x+Math.sin(k*2)*8,PY+12+a*9,3+S.leak.size/6,0,7);cx.fill();}
+    cx.fillStyle="#ff6b6b";cx.font="bold 13px Tahoma";cx.textAlign="center";cx.fillText("تسريب "+S.leak.size+" L/min",x,PY-24);}
+  // sensor nodes at points 1..3 (placed on nodes 1..3)
+  for(let i=0;i<3;i++){const x=nodes[i+1][0];const hot=idx===i||idx===i+1;
+    cx.fillStyle=hot?"#7a1f1f":"#0D5C2F";cx.strokeStyle=hot?"#ff6b6b":"#7fd4a0";cx.lineWidth=3;
+    cx.beginPath();cx.roundRect(x-48,PY-95,96,62,8);cx.fill();cx.stroke();
+    cx.fillStyle="#fff";cx.font="bold 12px Tahoma";cx.textAlign="center";cx.fillText("ESP32 · نقطة "+(i+1),x,PY-77);
+    cx.font="11px Tahoma";cx.fillText(m.f[i].toFixed(1)+" L/min",x,PY-60);cx.fillText(m.p[i].toFixed(2)+" bar",x,PY-44);
+    cx.strokeStyle="#7fd4a0";cx.lineWidth=2;cx.beginPath();cx.moveTo(x,PY-33);cx.lineTo(x,PY-9);cx.stroke();}
+  // source
+  cx.fillStyle="#E8730C";cx.beginPath();cx.arc(60,PY,24,0,7);cx.fill();cx.fillStyle="#fff";cx.font="bold 12px Tahoma";cx.textAlign="center";cx.fillText("مصدر",60,PY+4);
+  cx.fillStyle="#9fc4dd";cx.font="11px Tahoma";cx.fillText("تدفق الدخول "+m.inlet.toFixed(1)+" L/min",60,PY+50);
+}
+const c2=$("chart"),x2=c2.getContext("2d");
+function drawChart(){
+  const W=c2.width,H=c2.height;x2.clearRect(0,0,W,H);
+  x2.strokeStyle="#244a68";x2.lineWidth=1;for(let i=0;i<5;i++){x2.beginPath();x2.moveTo(40,10+i*45);x2.lineTo(W-10,10+i*45);x2.stroke();}
+  const cols=["#5be08a","#4aa3df","#E8730C"];
+  const mx=Math.max(60,...S.hist.flatMap(h=>h.f))*1.1;
+  for(let j=0;j<3;j++){x2.strokeStyle=cols[j];x2.lineWidth=2;x2.beginPath();
+    S.hist.forEach((h,i)=>{const x=40+i*(W-50)/150,y=H-20-(h.f[j]/mx)*(H-35);i?x2.lineTo(x,y):x2.moveTo(x,y);});x2.stroke();
+    x2.fillStyle=cols[j];x2.font="12px Tahoma";x2.textAlign="left";x2.fillText("نقطة "+(j+1),50+j*70,H-4);}
+  x2.fillStyle="#9fc4dd";x2.textAlign="right";x2.fillText(mx.toFixed(0),34,18);x2.fillText("0",34,H-18);
+}
+$("lk").onclick=()=>{S.leak={seg:+$("seg").value,size:+$("size").value};S.leakAt=Date.now();log("تم إنشاء تسريب "+S.leak.size+" L/min في القطاع "+(S.leak.seg+1));};
+$("fx").onclick=()=>{if(S.leak){log("تم إصلاح التسريب");}S.leak=null;S.leakAt=null;};
+$("rs").onclick=()=>{S.leak=null;S.hist=[];S.leakAt=null;lastDet=null;$("log").innerHTML="";};
+$("size").oninput=e=>{$("sv").textContent=e.target.value;if(S.leak)S.leak.size=+e.target.value};
+$("dem").oninput=e=>$("dv").textContent=e.target.value;
+$("noise").oninput=e=>$("nv").textContent=e.target.value;
+setInterval(step,200);
+const q=new URLSearchParams(location.search);if(q.get("demo")==="1"){setTimeout(()=>$("lk").click(),3000);}
+</script></body></html>
